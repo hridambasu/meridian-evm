@@ -1,18 +1,21 @@
 /**
  * Liquidation keeper.
  *
- *  1. Discovers borrowers per market from `Borrow` / `SupplyCollateral` logs
- *     (incrementally, from the last scanned block).
- *  2. Each tick, batches health-factor reads through multicall-style parallel calls.
+ *  1. Discovers borrowers per market from `Borrow` logs, scanning incrementally
+ *     from START_BLOCK (default 0) to the chain head.
+ *  2. Each tick, reads every known borrower's health factor in parallel.
  *  3. For every position with HF < 1 it sizes the liquidation off-chain, simulates
- *     the FlashLiquidator call (catches unprofitable / raced liquidations for free),
- *     then submits it. Zero inventory required: Meridian pays collateral first and
- *     the callback swaps it into the repayment.
+ *     the FlashLiquidator call (which catches unprofitable or already-taken
+ *     liquidations without spending gas), then submits it. No inventory is needed:
+ *     Meridian sends the collateral first and the callback swaps it into the repayment.
  *
- * Sizing: seize enough collateral to bring HF back above `TARGET_HF`, capped at the
+ * Sizing: seize enough collateral to bring HF back to `TARGET_HF`, capped at the
  * full collateral (which realises bad debt if the position is underwater).
+ *
+ *   npm run liquidator            # poll forever
+ *   npm run liquidator -- --once  # single pass, exits non-zero on RPC errors
  */
-import { parseAbiItem, type Address } from "viem";
+import { parseAbi, parseAbiItem, type Address } from "viem";
 import { meridianAbi, flashLiquidatorAbi } from "./abis.js";
 import {
   MARKETS,
@@ -34,8 +37,9 @@ const TARGET_HF = 1_100000000000000000n; // aim to restore HF to 1.10
 const MIN_PROFIT = BigInt(process.env.MIN_PROFIT ?? 1_000000); // 1 USDC
 const ONCE = process.argv.includes("--once");
 
+const oracleAbi = parseAbi(["function price() view returns (uint256)"]);
 const borrowers = new Map<string, Set<Address>>(); // marketId -> borrowers
-let fromBlock = 0n;
+let fromBlock = BigInt(process.env.START_BLOCK ?? 0);
 
 const borrowEvent = parseAbiItem(
   "event Borrow(bytes32 indexed id, address caller, address indexed onBehalf, address indexed receiver, uint256 assets, uint256 shares)",
@@ -113,7 +117,7 @@ async function checkMarket(m: MarketConfig) {
     const [[, , collateral], debt, price, lif] = await Promise.all([
       publicClient.readContract({ address: deployment.meridian, abi: meridianAbi, functionName: "position", args: [id, borrower] }),
       publicClient.readContract({ address: deployment.meridian, abi: meridianAbi, functionName: "expectedBorrowAssets", args: [m.params, borrower] }),
-      publicClient.readContract({ address: m.params.oracle, abi: [{ type: "function", name: "price", inputs: [], outputs: [{ type: "uint256" }], stateMutability: "view" }] as const, functionName: "price" }),
+      publicClient.readContract({ address: m.params.oracle, abi: oracleAbi, functionName: "price" }),
       liquidationIncentive(m.params.lltv),
     ]);
 

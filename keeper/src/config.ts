@@ -11,8 +11,12 @@ import {
 import { privateKeyToAccount } from "viem/accounts";
 import { foundry } from "viem/chains";
 
+/**
+ * Shared keeper configuration. Every value can be overridden through the
+ * environment; see `.env.example` at the repository root.
+ */
 export const RPC_URL = process.env.RPC_URL ?? "http://127.0.0.1:8545";
-// Anvil account #0 — local demo only. Use a dedicated hot key / KMS signer in production.
+// Anvil account #0, for the local demo only. Use a dedicated hot key or KMS signer anywhere else.
 const PRIVATE_KEY = (process.env.KEEPER_PRIVATE_KEY ??
   "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80") as Hex;
 
