@@ -3,19 +3,22 @@ pragma solidity ^0.8.24;
 
 import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {IOracle} from "../interfaces/IMeridian.sol";
 import {ISwapper} from "../periphery/FlashLiquidator.sol";
 
+// Test and local-devnet helpers. None of these contracts are meant for production use.
+
 /// @notice Test / local-devnet token with public mint.
 contract MockERC20 is ERC20 {
-    uint8 private immutable _dec;
+    uint8 private immutable DECIMALS;
 
     constructor(string memory name_, string memory symbol_, uint8 decimals_) ERC20(name_, symbol_) {
-        _dec = decimals_;
+        DECIMALS = decimals_;
     }
 
     function decimals() public view override returns (uint8) {
-        return _dec;
+        return DECIMALS;
     }
 
     function mint(address to, uint256 amount) external {
@@ -61,6 +64,8 @@ contract MockAggregator {
 /// @notice DEX stand-in: swaps at an oracle price minus a configurable slippage,
 /// minting the output token. Lets the local keeper demo full flash liquidations.
 contract MockSwapper is ISwapper {
+    using SafeERC20 for IERC20;
+
     IOracle public oracle; // price of tokenIn in tokenOut, 1e36 scaled
     uint256 public slippageBps;
 
@@ -73,7 +78,7 @@ contract MockSwapper is ISwapper {
         external
         returns (uint256 amountOut)
     {
-        IERC20(tokenIn).transferFrom(msg.sender, address(this), amountIn);
+        IERC20(tokenIn).safeTransferFrom(msg.sender, address(this), amountIn);
         amountOut = amountIn * oracle.price() / 1e36 * (10_000 - slippageBps) / 10_000;
         require(amountOut >= minAmountOut, "slippage");
         MockERC20(tokenOut).mint(receiver, amountOut);

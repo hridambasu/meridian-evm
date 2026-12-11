@@ -7,6 +7,7 @@ import {IERC20, IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extens
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
+import {SafeCast} from "@openzeppelin/contracts/utils/math/SafeCast.sol";
 
 import {IMeridian, MarketParams, Id, MarketParamsLib} from "../interfaces/IMeridian.sol";
 
@@ -19,6 +20,7 @@ struct MarketAllocation {
 }
 
 /// @title CuratorVault
+/// @author Hridam Basu
 /// @notice ERC-4626 vault that lends one asset across several Meridian isolated
 /// markets. Depositors pick a curator (risk manager), not individual markets.
 ///
@@ -33,6 +35,7 @@ struct MarketAllocation {
 /// depositors can exit before it lands. Risk-reducing changes are instant.
 contract CuratorVault is ERC4626, Ownable {
     using Math for uint256;
+    using SafeCast for uint256;
     using SafeERC20 for IERC20;
     using MarketParamsLib for MarketParams;
 
@@ -81,6 +84,7 @@ contract CuratorVault is ERC4626, Ownable {
     event SetFeeRecipient(address feeRecipient);
     event SubmitTimelock(uint256 newTimelock);
     event SetTimelock(uint256 newTimelock);
+    event RevokePendingTimelock(address indexed caller);
     event SubmitCap(address indexed caller, Id indexed id, uint256 cap);
     event SetCap(address indexed caller, Id indexed id, uint256 cap);
     event RevokePendingCap(address indexed caller, Id indexed id);
@@ -117,7 +121,9 @@ contract CuratorVault is ERC4626, Ownable {
         string memory _name,
         string memory _symbol
     ) ERC4626(_asset) ERC20(_name, _symbol) Ownable(_owner) {
-        if (initialTimelock < MIN_TIMELOCK || initialTimelock > MAX_TIMELOCK) revert InvalidTimelock();
+        if (initialTimelock < MIN_TIMELOCK || initialTimelock > MAX_TIMELOCK) {
+            revert InvalidTimelock();
+        }
         MERIDIAN = meridian;
         timelock = initialTimelock;
         uint8 assetDecimals = IERC20Metadata(address(_asset)).decimals();
@@ -130,18 +136,30 @@ contract CuratorVault is ERC4626, Ownable {
     /* ------------------------------------------------------------------ */
 
     modifier onlyCuratorRole() {
-        if (msg.sender != curator && msg.sender != owner()) revert NotCuratorRole();
+        _checkCuratorRole();
         _;
     }
 
     modifier onlyAllocatorRole() {
-        if (!isAllocator[msg.sender] && msg.sender != curator && msg.sender != owner()) revert NotAllocatorRole();
+        _checkAllocatorRole();
         _;
     }
 
     modifier onlyGuardianRole() {
-        if (msg.sender != guardian && msg.sender != owner()) revert NotGuardianRole();
+        _checkGuardianRole();
         _;
+    }
+
+    function _checkCuratorRole() internal view {
+        if (msg.sender != curator && msg.sender != owner()) revert NotCuratorRole();
+    }
+
+    function _checkAllocatorRole() internal view {
+        if (!isAllocator[msg.sender] && msg.sender != curator && msg.sender != owner()) revert NotAllocatorRole();
+    }
+
+    function _checkGuardianRole() internal view {
+        if (msg.sender != guardian && msg.sender != owner()) revert NotGuardianRole();
     }
 
     function setCurator(address newCurator) external onlyOwner {
@@ -163,7 +181,7 @@ contract CuratorVault is ERC4626, Ownable {
         if (newFee > MAX_FEE) revert MaxFeeExceeded();
         if (newFee != 0 && feeRecipient == address(0)) revert ZeroFeeRecipient();
         _accrueFee(); // don't apply new fee retroactively
-        fee = uint96(newFee);
+        fee = newFee.toUint96();
         emit SetFee(newFee);
     }
 
@@ -187,7 +205,8 @@ contract CuratorVault is ERC4626, Ownable {
             delete pendingTimelock;
             emit SetTimelock(newTimelock);
         } else {
-            pendingTimelock = Pending(uint192(newTimelock), uint64(block.timestamp + timelock));
+            pendingTimelock =
+                Pending({value: newTimelock.toUint192(), validAt: (block.timestamp + timelock).toUint64()});
             emit SubmitTimelock(newTimelock);
         }
     }
@@ -203,12 +222,15 @@ contract CuratorVault is ERC4626, Ownable {
 
     function revokePendingTimelock() external onlyGuardianRole {
         delete pendingTimelock;
+        emit RevokePendingTimelock(msg.sender);
     }
 
     /* ------------------------------------------------------------------ */
     /*                                  CAPS                              */
     /* ------------------------------------------------------------------ */
 
+    /// @notice Proposes a supply cap for a market. Lowering a cap (including to 0) is instant;
+    /// raising one, which also adds new markets to the vault, waits for the timelock.
     function submitCap(MarketParams memory params, uint256 newCap) external onlyCuratorRole {
         Id id = params.id();
         if (params.loanToken != asset()) revert InconsistentAsset();
@@ -222,12 +244,13 @@ contract CuratorVault is ERC4626, Ownable {
         if (newCap < currentCap) {
             _setCap(params, id, newCap);
         } else {
-            pendingCap[id] = Pending(uint192(newCap), uint64(block.timestamp + timelock));
+            pendingCap[id] = Pending({value: newCap.toUint184(), validAt: (block.timestamp + timelock).toUint64()});
             _params[id] = params;
             emit SubmitCap(msg.sender, id, newCap);
         }
     }
 
+    /// @notice Applies a pending cap once its timelock has elapsed. Callable by anyone.
     function acceptCap(MarketParams memory params) external {
         Id id = params.id();
         Pending memory p = pendingCap[id];
@@ -236,6 +259,7 @@ contract CuratorVault is ERC4626, Ownable {
         _setCap(params, id, p.value);
     }
 
+    /// @notice Cancels a pending cap raise. The guardian, curator or owner can veto.
     function revokePendingCap(Id id) external {
         if (msg.sender != guardian && msg.sender != curator && msg.sender != owner()) revert NotGuardianRole();
         delete pendingCap[id];
@@ -252,7 +276,7 @@ contract CuratorVault is ERC4626, Ownable {
             // Snapshot accrued fees before a new market starts contributing to totalAssets.
             _updateLastTotalAssets(lastTotalAssets + MERIDIAN.expectedSupplyAssets(params, address(this)));
         }
-        c.cap = uint184(newCap);
+        c.cap = newCap.toUint184();
         delete pendingCap[id];
         emit SetCap(msg.sender, id, newCap);
     }
@@ -261,6 +285,7 @@ contract CuratorVault is ERC4626, Ownable {
     /*                                 QUEUES                             */
     /* ------------------------------------------------------------------ */
 
+    /// @notice Sets the order in which deposits fill markets. Every entry must have a non-zero cap.
     function setSupplyQueue(Id[] calldata newQueue) external onlyAllocatorRole {
         if (newQueue.length > MAX_QUEUE_LENGTH) revert MaxQueueLengthExceeded();
         for (uint256 i; i < newQueue.length; ++i) {
@@ -343,9 +368,8 @@ contract CuratorVault is ERC4626, Ownable {
                 totalWithdrawn += withdrawn;
                 emit ReallocateWithdraw(msg.sender, id, withdrawn);
             } else if (a.assets > supplied) {
-                uint256 toSupply = a.assets == type(uint256).max
-                    ? _zeroFloorSub(totalWithdrawn, totalSupplied)
-                    : a.assets - supplied;
+                uint256 toSupply =
+                    a.assets == type(uint256).max ? _zeroFloorSub(totalWithdrawn, totalSupplied) : a.assets - supplied;
                 if (toSupply == 0) continue;
                 if (supplied + toSupply > config[id].cap) revert SupplyCapExceeded(id);
                 MERIDIAN.supply(a.params, toSupply, 0, address(this), "");

@@ -24,7 +24,8 @@ contract Deploy is Script {
     uint256 constant LLTV_RWA = 0.915e18;
 
     function run() external {
-        uint256 pk = vm.envOr("PRIVATE_KEY", uint256(0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80));
+        uint256 pk =
+            vm.envOr("PRIVATE_KEY", uint256(0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80));
         address deployer = vm.addr(pk);
 
         vm.startBroadcast(pk);
@@ -49,9 +50,12 @@ contract Deploy is Script {
         // NAV 1.02, 1% max move per update, 1% haircut, 3-day heartbeat
         NavOracle tbillOracle = new NavOracle(deployer, 1.02e18, 6, 6, 3 days, 100, 100);
 
-        MarketParams memory ethMkt = MarketParams(address(usdc), address(weth), address(ethOracle), address(irm), LLTV_CRYPTO);
-        MarketParams memory btcMkt = MarketParams(address(usdc), address(wbtc), address(btcOracle), address(irm), LLTV_CRYPTO);
-        MarketParams memory rwaMkt = MarketParams(address(usdc), address(tbill), address(tbillOracle), address(fixed5), LLTV_RWA);
+        MarketParams memory ethMkt =
+            MarketParams(address(usdc), address(weth), address(ethOracle), address(irm), LLTV_CRYPTO);
+        MarketParams memory btcMkt =
+            MarketParams(address(usdc), address(wbtc), address(btcOracle), address(irm), LLTV_CRYPTO);
+        MarketParams memory rwaMkt =
+            MarketParams(address(usdc), address(tbill), address(tbillOracle), address(fixed5), LLTV_RWA);
         meridian.createMarket(ethMkt);
         meridian.createMarket(btcMkt);
         meridian.createMarket(rwaMkt);

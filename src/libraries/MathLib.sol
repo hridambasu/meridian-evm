@@ -6,6 +6,8 @@ uint256 constant WAD = 1e18;
 /// @title MathLib
 /// @notice Fixed-point helpers. All "w" functions operate on 18-decimal WAD numbers.
 library MathLib {
+    error Uint128Overflow();
+
     function wMulDown(uint256 x, uint256 y) internal pure returns (uint256) {
         return mulDivDown(x, y, WAD);
     }
@@ -27,8 +29,9 @@ library MathLib {
     }
 
     /// @dev Third-order Taylor approximation of e^(x*n) - 1, used to continuously
-    /// compound a per-second rate x over n seconds. Underestimates slightly, which
-    /// is the conservative direction for lenders' accounting of borrower debt.
+    /// compound a per-second rate x over n seconds. It slightly underestimates for
+    /// large x*n; at realistic rates and accrual intervals the error is negligible,
+    /// and any interaction with the market resets the interval.
     function wTaylorCompounded(uint256 x, uint256 n) internal pure returns (uint256) {
         uint256 firstTerm = x * n;
         uint256 secondTerm = mulDivDown(firstTerm, firstTerm, 2 * WAD);
@@ -45,7 +48,8 @@ library MathLib {
     }
 
     function toUint128(uint256 x) internal pure returns (uint128) {
-        require(x <= type(uint128).max, "uint128 overflow");
+        if (x > type(uint128).max) revert Uint128Overflow();
+        // forge-lint: disable-next-line(unsafe-typecast)
         return uint128(x);
     }
 }
@@ -104,7 +108,10 @@ library ExpLib {
             int256 r5 = (r4 * r) / 1e18;
             int256 expR = 1e18 + r + r2 / 2 + r3 / 6 + r4 / 24 + r5 / 120;
 
+            // |q| <= 67 on the accepted input range, so the casts below cannot truncate.
+            // forge-lint: disable-next-line(unsafe-typecast)
             if (q >= 0) return expR << uint256(q);
+            // forge-lint: disable-next-line(unsafe-typecast)
             return expR >> uint256(-q);
         }
     }

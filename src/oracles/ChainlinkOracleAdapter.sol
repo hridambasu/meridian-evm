@@ -53,6 +53,8 @@ contract ChainlinkOracleAdapter is IOracle {
         (, int256 answer,, uint256 updatedAt,) = feed.latestRoundData();
         if (answer <= 0) revert NegativePrice();
         if (block.timestamp - updatedAt > MAX_STALENESS) revert StalePrice();
+        // answer > 0 was checked above.
+        // forge-lint: disable-next-line(unsafe-typecast)
         return uint256(answer);
     }
 }

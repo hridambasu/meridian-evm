@@ -16,16 +16,25 @@ import {
     IMeridianRepayCallback,
     IMeridianSupplyCallback,
     IMeridianSupplyCollateralCallback,
-    IMeridianFlashLoanCallback
+    IMeridianFlashLoanCallback,
+    IMeridian
 } from "./interfaces/IMeridian.sol";
 import {MathLib, SharesMathLib, WAD} from "./libraries/MathLib.sol";
 
 /// @title Meridian
-/// @notice Singleton, permissionless isolated lending markets.
-/// Each market = (loanToken, collateralToken, oracle, irm, lltv). Risk is fully
-/// contained per market: a bad oracle or collateral in one market cannot
-/// create bad debt in another. Curator vaults sit on top to diversify.
-contract Meridian {
+/// @author Hridam Basu
+/// @notice Singleton contract holding permissionless, isolated lending markets.
+/// @dev Each market is the tuple (loanToken, collateralToken, oracle, irm, lltv) and its id is the
+/// hash of that tuple. Risk is contained per market: a faulty oracle or collateral token in one
+/// market cannot create bad debt in another. Curator vaults sit on top to diversify across markets.
+///
+/// Conventions:
+///  - Amounts are in token units; rates, fees and LTVs are WAD (1e18 = 100%).
+///  - Every entry point takes exactly one of `assets` / `shares` (the other must be 0).
+///  - Rounding always favours the protocol: debt rounds up, claims round down.
+///  - Tokens move last. Optional callbacks run before the pull, so integrators can source funds
+///    (e.g. flash liquidations) after all state changes are final.
+contract Meridian is IMeridian {
     using MathLib for uint256;
     using MathLib for uint128;
     using SharesMathLib for uint256;
@@ -67,10 +76,20 @@ contract Meridian {
     event CreateMarket(Id indexed id, MarketParams params);
     event Supply(Id indexed id, address indexed caller, address indexed onBehalf, uint256 assets, uint256 shares);
     event Withdraw(
-        Id indexed id, address caller, address indexed onBehalf, address indexed receiver, uint256 assets, uint256 shares
+        Id indexed id,
+        address caller,
+        address indexed onBehalf,
+        address indexed receiver,
+        uint256 assets,
+        uint256 shares
     );
     event Borrow(
-        Id indexed id, address caller, address indexed onBehalf, address indexed receiver, uint256 assets, uint256 shares
+        Id indexed id,
+        address caller,
+        address indexed onBehalf,
+        address indexed receiver,
+        uint256 assets,
+        uint256 shares
     );
     event Repay(Id indexed id, address indexed caller, address indexed onBehalf, uint256 assets, uint256 shares);
     event SupplyCollateral(Id indexed id, address indexed caller, address indexed onBehalf, uint256 assets);
@@ -109,6 +128,7 @@ contract Meridian {
     error InsufficientLiquidity();
     error HealthyPosition();
     error AlreadySet();
+    error MaxLltvExceeded();
 
     constructor(address newOwner) {
         if (newOwner == address(0)) revert ZeroAddress();
@@ -117,41 +137,51 @@ contract Meridian {
     }
 
     modifier onlyOwner() {
-        if (msg.sender != owner) revert NotOwner();
+        _checkOwner();
         _;
+    }
+
+    function _checkOwner() internal view {
+        if (msg.sender != owner) revert NotOwner();
     }
 
     /* ------------------------------------------------------------------ */
     /*                              GOVERNANCE                            */
     /* ------------------------------------------------------------------ */
 
+    /// @notice Transfers governance. Setting `address(0)` renounces it permanently.
     function setOwner(address newOwner) external onlyOwner {
         owner = newOwner;
         emit SetOwner(newOwner);
     }
 
+    /// @notice Whitelists an interest rate model for market creation. IRMs can never be disabled,
+    /// because existing markets are immutable.
     function enableIrm(address irm) external onlyOwner {
         if (isIrmEnabled[irm]) revert AlreadySet();
         isIrmEnabled[irm] = true;
         emit EnableIrm(irm);
     }
 
+    /// @notice Whitelists a liquidation LTV for market creation. Must be strictly below 100%.
     function enableLltv(uint256 lltv) external onlyOwner {
         if (isLltvEnabled[lltv]) revert AlreadySet();
-        require(lltv < WAD, "lltv >= 100%");
+        if (lltv >= WAD) revert MaxLltvExceeded();
         isLltvEnabled[lltv] = true;
         emit EnableLltv(lltv);
     }
 
+    /// @notice Sets the protocol's share of a market's interest, capped at `MAX_FEE`.
     function setFee(MarketParams memory params, uint256 newFee) external onlyOwner {
         Id id = params.id();
         if (market[id].lastUpdate == 0) revert MarketNotCreated();
         if (newFee > MAX_FEE) revert MaxFeeExceeded();
         _accrueInterest(params, id); // fee must not apply retroactively
-        market[id].fee = uint128(newFee);
+        market[id].fee = newFee.toUint128();
         emit SetFee(id, newFee);
     }
 
+    /// @notice Sets the address credited with fee shares in every market.
     function setFeeRecipient(address newFeeRecipient) external onlyOwner {
         feeRecipient = newFeeRecipient;
         emit SetFeeRecipient(newFeeRecipient);
@@ -181,6 +211,11 @@ contract Meridian {
     /*                          SUPPLY / WITHDRAW                         */
     /* ------------------------------------------------------------------ */
 
+    /// @notice Supplies loan tokens to a market and credits supply shares to `onBehalf`.
+    /// @param assets Amount of loan token to supply (or 0 to specify `shares`).
+    /// @param shares Supply shares to mint (or 0 to specify `assets`).
+    /// @param data If non-empty, `onMeridianSupply` is called on the sender before tokens are pulled.
+    /// @return The assets supplied and shares minted.
     function supply(MarketParams memory params, uint256 assets, uint256 shares, address onBehalf, bytes calldata data)
         external
         returns (uint256, uint256)
@@ -208,6 +243,9 @@ contract Meridian {
         return (assets, shares);
     }
 
+    /// @notice Withdraws loan tokens supplied by `onBehalf` to `receiver`. The caller must be
+    /// `onBehalf` or authorised by it. Reverts if the market would be left with less liquidity than debt.
+    /// @return The assets withdrawn and shares burned.
     function withdraw(MarketParams memory params, uint256 assets, uint256 shares, address onBehalf, address receiver)
         external
         returns (uint256, uint256)
@@ -239,6 +277,9 @@ contract Meridian {
     /*                            BORROW / REPAY                          */
     /* ------------------------------------------------------------------ */
 
+    /// @notice Borrows loan tokens against `onBehalf`'s collateral and sends them to `receiver`.
+    /// The caller must be `onBehalf` or authorised by it, and the position must stay healthy.
+    /// @return The assets borrowed and borrow shares minted.
     function borrow(MarketParams memory params, uint256 assets, uint256 shares, address onBehalf, address receiver)
         external
         returns (uint256, uint256)
@@ -267,6 +308,10 @@ contract Meridian {
         return (assets, shares);
     }
 
+    /// @notice Repays debt on behalf of any borrower. Repaying by `shares` is the only way to
+    /// close a position exactly, since the asset amount of a debt grows every second.
+    /// @param data If non-empty, `onMeridianRepay` is called on the sender before tokens are pulled.
+    /// @return The assets repaid and borrow shares burned.
     function repay(MarketParams memory params, uint256 assets, uint256 shares, address onBehalf, bytes calldata data)
         external
         returns (uint256, uint256)
@@ -298,6 +343,7 @@ contract Meridian {
     /*                              COLLATERAL                            */
     /* ------------------------------------------------------------------ */
 
+    /// @notice Adds collateral to `onBehalf`'s position. Anyone can top up anyone.
     /// @dev No interest accrual needed: collateral does not earn interest.
     function supplyCollateral(MarketParams memory params, uint256 assets, address onBehalf, bytes calldata data)
         external
@@ -316,6 +362,8 @@ contract Meridian {
         IERC20(params.collateralToken).safeTransferFrom(msg.sender, address(this), assets);
     }
 
+    /// @notice Removes collateral from `onBehalf`'s position. The caller must be `onBehalf` or
+    /// authorised by it, and the position must stay healthy.
     function withdrawCollateral(MarketParams memory params, uint256 assets, address onBehalf, address receiver)
         external
     {
@@ -343,6 +391,11 @@ contract Meridian {
     /// If the borrower's collateral reaches zero with debt outstanding, the
     /// remainder is realised as bad debt and socialised across that market's
     /// suppliers only.
+    /// @param seizedAssets Collateral to seize (or 0 to specify `repaidShares`).
+    /// @param repaidShares Borrow shares to repay (or 0 to specify `seizedAssets`).
+    /// @param data If non-empty, `onMeridianLiquidate` is called on the sender after the collateral
+    /// transfer and before the repayment is pulled.
+    /// @return The collateral seized and loan assets repaid.
     function liquidate(
         MarketParams memory params,
         address borrower,
@@ -366,9 +419,8 @@ contract Meridian {
             uint256 seizedQuoted = seizedAssets.mulDivUp(collateralPrice, ORACLE_PRICE_SCALE);
             repaidShares = seizedQuoted.wDivUp(lif).toSharesUp(m.totalBorrowAssets, m.totalBorrowShares);
         } else {
-            seizedAssets = repaidShares.toAssetsDown(m.totalBorrowAssets, m.totalBorrowShares).wMulDown(lif).mulDivDown(
-                ORACLE_PRICE_SCALE, collateralPrice
-            );
+            seizedAssets = repaidShares.toAssetsDown(m.totalBorrowAssets, m.totalBorrowShares).wMulDown(lif)
+                .mulDivDown(ORACLE_PRICE_SCALE, collateralPrice);
         }
         uint256 repaidAssets = repaidShares.toAssetsUp(m.totalBorrowAssets, m.totalBorrowShares);
 
@@ -382,9 +434,8 @@ contract Meridian {
         uint256 badDebtAssets;
         if (pos.collateral == 0 && pos.borrowShares > 0) {
             badDebtShares = pos.borrowShares;
-            badDebtAssets = MathLib.min(
-                m.totalBorrowAssets, badDebtShares.toAssetsUp(m.totalBorrowAssets, m.totalBorrowShares)
-            );
+            badDebtAssets =
+                MathLib.min(m.totalBorrowAssets, badDebtShares.toAssetsUp(m.totalBorrowAssets, m.totalBorrowShares));
             m.totalBorrowAssets -= badDebtAssets.toUint128();
             m.totalSupplyAssets -= badDebtAssets.toUint128();
             m.totalBorrowShares -= badDebtShares.toUint128();
@@ -400,17 +451,19 @@ contract Meridian {
         return (seizedAssets, repaidAssets);
     }
 
+    /// @notice Bonus paid to liquidators, as a WAD multiplier on repaid value:
+    /// `min(MAX_LIQUIDATION_INCENTIVE_FACTOR, 1 / (1 - LIQUIDATION_CURSOR * (1 - lltv)))`.
     function liquidationIncentiveFactor(uint256 lltv) public pure returns (uint256) {
-        return MathLib.min(
-            MAX_LIQUIDATION_INCENTIVE_FACTOR, WAD.wDivDown(WAD - LIQUIDATION_CURSOR.wMulDown(WAD - lltv))
-        );
+        return
+            MathLib.min(MAX_LIQUIDATION_INCENTIVE_FACTOR, WAD.wDivDown(WAD - LIQUIDATION_CURSOR.wMulDown(WAD - lltv)));
     }
 
     /* ------------------------------------------------------------------ */
     /*                              FLASH LOANS                           */
     /* ------------------------------------------------------------------ */
 
-    /// @notice Free flash loans of any token held by the contract (all markets' liquidity).
+    /// @notice Fee-free flash loan of any token the contract holds (every market's liquidity and collateral).
+    /// The sender must implement `onMeridianFlashLoan` and approve the repayment.
     function flashLoan(address token, uint256 assets, bytes calldata data) external {
         if (assets == 0) revert ZeroAssets();
         emit FlashLoan(msg.sender, token, assets);
@@ -423,6 +476,7 @@ contract Meridian {
     /*                             AUTHORIZATION                          */
     /* ------------------------------------------------------------------ */
 
+    /// @notice Lets `authorized` withdraw, borrow and remove collateral on the caller's behalf.
     function setAuthorization(address authorized, bool newIsAuthorized) external {
         isAuthorized[msg.sender][authorized] = newIsAuthorized;
         emit SetAuthorization(msg.sender, authorized, newIsAuthorized);
@@ -436,6 +490,7 @@ contract Meridian {
     /*                           INTEREST ACCRUAL                         */
     /* ------------------------------------------------------------------ */
 
+    /// @notice Accrues interest (and protocol fees) on a market up to the current block.
     function accrueInterest(MarketParams memory params) external {
         Id id = params.id();
         if (market[id].lastUpdate == 0) revert MarketNotCreated();
@@ -492,11 +547,16 @@ contract Meridian {
     /*                       VIEW HELPERS (FOR VAULTS / UI)               */
     /* ------------------------------------------------------------------ */
 
-    /// @notice Market balances as they would be after accruing interest now.
+    /// @notice Market balances as they would be after accruing interest at the current block.
     function expectedMarketBalances(MarketParams memory params)
         public
         view
-        returns (uint256 totalSupplyAssets, uint256 totalSupplyShares, uint256 totalBorrowAssets, uint256 totalBorrowShares)
+        returns (
+            uint256 totalSupplyAssets,
+            uint256 totalSupplyShares,
+            uint256 totalBorrowAssets,
+            uint256 totalBorrowShares
+        )
     {
         Id id = params.id();
         Market memory m = market[id];
@@ -518,11 +578,13 @@ contract Meridian {
         }
     }
 
+    /// @notice `user`'s supply in loan-token units, including interest not yet accrued on-chain.
     function expectedSupplyAssets(MarketParams memory params, address user) external view returns (uint256) {
         (uint256 tsa, uint256 tss,,) = expectedMarketBalances(params);
         return position[params.id()][user].supplyShares.toAssetsDown(tsa, tss);
     }
 
+    /// @notice `user`'s debt in loan-token units, including interest not yet accrued on-chain.
     function expectedBorrowAssets(MarketParams memory params, address user) public view returns (uint256) {
         (,, uint256 tba, uint256 tbs) = expectedMarketBalances(params);
         return uint256(position[params.id()][user].borrowShares).toAssetsUp(tba, tbs);

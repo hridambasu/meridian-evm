@@ -5,6 +5,7 @@ import {IIrm, MarketParams, Market, Id, MarketParamsLib} from "../interfaces/IMe
 import {ExpLib, WAD} from "../libraries/MathLib.sol";
 
 /// @title AdaptiveCurveIrm
+/// @author Hridam Basu
 /// @notice Interest rate model that (1) applies a kinked curve around a target
 /// utilization and (2) continuously moves the whole curve up or down depending on
 /// how long utilization stays away from target. This removes the need for
@@ -48,6 +49,8 @@ contract AdaptiveCurveIrm is IIrm {
         Id id = params.id();
         (uint256 avgRate, int256 endRateAtTarget) = _borrowRate(id, m);
         rateAtTarget[id] = endRateAtTarget;
+        // endRateAtTarget is clamped to [MIN_RATE_AT_TARGET, MAX_RATE_AT_TARGET], so it is positive.
+        // forge-lint: disable-next-line(unsafe-typecast)
         emit BorrowRateUpdate(id, avgRate, uint256(endRateAtTarget));
         return avgRate;
     }
@@ -55,8 +58,10 @@ contract AdaptiveCurveIrm is IIrm {
     /// @return avgRate Average per-second rate over the elapsed period (trapezoid rule).
     /// @return endRateAtTarget rateAtTarget to persist.
     function _borrowRate(Id id, Market memory m) internal view returns (uint256, int256) {
-        int256 utilization =
-            m.totalSupplyAssets > 0 ? int256(uint256(m.totalBorrowAssets) * WAD / m.totalSupplyAssets) : int256(0);
+        uint256 utilizationWad = m.totalSupplyAssets > 0 ? uint256(m.totalBorrowAssets) * WAD / m.totalSupplyAssets : 0;
+        // Both totals are uint128, so the quotient fits comfortably in int256.
+        // forge-lint: disable-next-line(unsafe-typecast)
+        int256 utilization = int256(utilizationWad);
 
         int256 errNormFactor = utilization > TARGET_UTILIZATION ? WAD_INT - TARGET_UTILIZATION : TARGET_UTILIZATION;
         int256 err = (utilization - TARGET_UTILIZATION) * WAD_INT / errNormFactor;
@@ -84,6 +89,8 @@ contract AdaptiveCurveIrm is IIrm {
             }
         }
 
+        // The curve is positive for err >= -1 and a positive rate at target.
+        // forge-lint: disable-next-line(unsafe-typecast)
         return (uint256(_curve(avgRateAtTarget, err)), endRateAtTarget);
     }
 

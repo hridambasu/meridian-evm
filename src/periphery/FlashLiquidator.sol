@@ -53,7 +53,9 @@ contract FlashLiquidator is IMeridianLiquidateCallback {
     ) external returns (uint256 profit) {
         if (msg.sender != OWNER) revert NotOwner();
 
-        bytes memory data = abi.encode(CallbackData(params, swapper, seizedAssets, minProfit));
+        bytes memory data = abi.encode(
+            CallbackData({params: params, swapper: swapper, seizedAssets: seizedAssets, minProfit: minProfit})
+        );
         (, uint256 repaid) = MERIDIAN.liquidate(params, borrower, seizedAssets, 0, data);
 
         profit = IERC20(params.loanToken).balanceOf(address(this));
@@ -66,9 +68,14 @@ contract FlashLiquidator is IMeridianLiquidateCallback {
         CallbackData memory cb = abi.decode(data, (CallbackData));
 
         IERC20(cb.params.collateralToken).forceApprove(address(cb.swapper), cb.seizedAssets);
-        uint256 out = cb.swapper.swap(
-            cb.params.collateralToken, cb.params.loanToken, cb.seizedAssets, repaidAssets + cb.minProfit, address(this)
-        );
+        uint256 out = cb.swapper
+            .swap(
+                cb.params.collateralToken,
+                cb.params.loanToken,
+                cb.seizedAssets,
+                repaidAssets + cb.minProfit,
+                address(this)
+            );
         if (out < repaidAssets + cb.minProfit) revert InsufficientProfit(out, repaidAssets + cb.minProfit);
 
         IERC20(cb.params.loanToken).forceApprove(address(MERIDIAN), repaidAssets);
