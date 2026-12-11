@@ -1,25 +1,48 @@
 [profile.default]
 src = "src"
+test = "test"
+script = "script"
 out = "out"
 libs = ["lib"]
-fs_permissions = [{ access = "read-write", path = "./deployments" }]
-solc = "/root/.solc/solc-0.8.27"
-offline = true
+solc_version = "0.8.27"
+evm_version = "cancun"
 optimizer = true
 optimizer_runs = 999
+# The liquidation path needs the IR pipeline to stay under the stack limit.
 via_ir = true
+fs_permissions = [{ access = "read-write", path = "./deployments" }]
 remappings = [
   "@openzeppelin/contracts/=lib/openzeppelin-contracts/contracts/",
   "forge-std/=lib/forge-std/src/",
 ]
 
-[fuzz]
+[profile.default.fuzz]
 runs = 512
 
-[invariant]
+[profile.default.invariant]
 runs = 128
 depth = 64
 fail_on_revert = false
 
+# Heavier settings for CI: `FOUNDRY_PROFILE=ci forge test`
+[profile.ci.fuzz]
+runs = 4096
+
+[profile.ci.invariant]
+runs = 256
+depth = 128
+fail_on_revert = false
+
 [fmt]
 line_length = 120
+tab_width = 4
+bracket_spacing = false
+int_types = "long"
+quote_style = "double"
+number_underscore = "preserve"
+sort_imports = false
+
+[lint]
+# Test and script helpers intentionally use positional struct literals and
+# SCREAMING_CASE actor addresses; keep lint focused on production code.
+ignore = ["test/**/*.sol", "script/**/*.sol", "src/mocks/*.sol"]
