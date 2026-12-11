@@ -15,7 +15,7 @@
  *   npm run liquidator            # poll forever
  *   npm run liquidator -- --once  # single pass, exits non-zero on RPC errors
  */
-import { parseAbi, parseAbiItem, type Address } from "viem";
+import { formatUnits, parseAbi, parseAbiItem, type Address } from "viem";
 import { meridianAbi, flashLiquidatorAbi } from "./abis.js";
 import {
   MARKETS,
@@ -38,6 +38,7 @@ const MIN_PROFIT = BigInt(process.env.MIN_PROFIT ?? 1_000000); // 1 USDC
 const ONCE = process.argv.includes("--once");
 
 const oracleAbi = parseAbi(["function price() view returns (uint256)"]);
+const short = (a: Address) => `${a.slice(0, 6)}…${a.slice(-4)}`;
 const borrowers = new Map<string, Set<Address>>(); // marketId -> borrowers
 let fromBlock = BigInt(process.env.START_BLOCK ?? 0);
 
@@ -122,7 +123,9 @@ async function checkMarket(m: MarketConfig) {
     ]);
 
     const seize = sizeSeize(collateral, debt, price, m.params.lltv, lif);
-    log("liq", `${m.name} ${borrower} HF=${fmtWad(hf)} debt=${fmtUsd(debt)} -> seizing ${seize} of ${collateral}`);
+    const symbol = m.name.split("/")[0];
+    const amount = (x: bigint) => Number(formatUnits(x, m.collateralDecimals)).toLocaleString("en-US", { maximumFractionDigits: 4 });
+    log("liq", `${m.name} ${short(borrower)} HF=${fmtWad(hf)} debt=${fmtUsd(debt)} -> seizing ${amount(seize)} of ${amount(collateral)} ${symbol}`);
 
     try {
       const { request, result } = await publicClient.simulateContract({
@@ -134,9 +137,9 @@ async function checkMarket(m: MarketConfig) {
       });
       const hash = await walletClient.writeContract(request);
       const receipt = await publicClient.waitForTransactionReceipt({ hash });
-      log("liq", `✔ liquidated ${borrower} in ${m.name}: profit ${fmtUsd(result)} USDC, gas ${receipt.gasUsed} (${hash})`);
+      log("liq", `✔ liquidated ${short(borrower)} in ${m.name}: profit ${fmtUsd(result)} USDC, gas ${receipt.gasUsed}, tx ${hash}`);
     } catch (e) {
-      log("liq", `✘ skipped ${borrower}: ${(e as Error).message.split("\n")[0]}`);
+      log("liq", `✘ skipped ${short(borrower)}: ${(e as Error).message.split("\n")[0]}`);
     }
   }
 }
