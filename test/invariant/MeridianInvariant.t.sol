@@ -26,7 +26,7 @@ contract Handler is CommonBase, StdCheats, StdUtils {
         weth = _weth;
         oracle = _oracle;
         for (uint256 i; i < 4; ++i) {
-            address a = address(uint160(0x1000 + i));
+            address a = makeAddr(string.concat("actor", vm.toString(i)));
             actors.push(a);
             vm.startPrank(a);
             usdc.approve(address(meridian), type(uint256).max);

@@ -5,10 +5,10 @@ import {Test} from "forge-std/Test.sol";
 
 import {Meridian} from "../src/Meridian.sol";
 import {AdaptiveCurveIrm} from "../src/irm/AdaptiveCurveIrm.sol";
-import {FixedRateIrm} from "../src/irm/FixedRateIrm.sol";
 import {MockERC20, MockOracle} from "../src/mocks/Mocks.sol";
-import {MarketParams, Id, MarketParamsLib, IMeridian} from "../src/interfaces/IMeridian.sol";
+import {MarketParams, Id, MarketParamsLib} from "../src/interfaces/IMeridian.sol";
 
+/// @notice Shared fixture: one WETH/USDC market at 86% LLTV on the adaptive IRM, priced at $3,000.
 abstract contract BaseTest is Test {
     using MarketParamsLib for MarketParams;
 

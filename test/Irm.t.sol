@@ -3,6 +3,7 @@ pragma solidity ^0.8.24;
 
 import {BaseTest} from "./BaseTest.sol";
 import {ExpLib} from "../src/libraries/MathLib.sol";
+import {Market} from "../src/interfaces/IMeridian.sol";
 
 contract IrmTest is BaseTest {
     function test_wExp_accuracy() public pure {
@@ -54,5 +55,3 @@ contract IrmTest is BaseTest {
 
     function _emptyMarket() internal pure returns (Market memory m) {}
 }
-
-import {Market} from "../src/interfaces/IMeridian.sol";

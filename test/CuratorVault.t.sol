@@ -33,7 +33,9 @@ contract CuratorVaultTest is BaseTest {
         btcId = btcParams.id();
         meridian.createMarket(btcParams);
 
-        vault = new CuratorVault(OWNER, IMeridian(address(meridian)), TIMELOCK, IERC20(address(usdc)), "Meridian USDC Prime", "mUSDC");
+        vault = new CuratorVault(
+            OWNER, IMeridian(address(meridian)), TIMELOCK, IERC20(address(usdc)), "Meridian USDC Prime", "mUSDC"
+        );
         vm.startPrank(OWNER);
         vault.setCurator(CURATOR);
         vault.setIsAllocator(ALLOCATOR, true);
@@ -113,6 +115,39 @@ contract CuratorVaultTest is BaseTest {
         vault.submitCap(bad, 1);
     }
 
+    function test_guardianCanVetoTimelockDecrease() public {
+        vm.prank(OWNER);
+        vault.submitTimelock(3 days);
+        vm.prank(OWNER);
+        vault.submitTimelock(1 days);
+
+        vm.prank(DEPOSITOR);
+        vm.expectRevert(CuratorVault.NotGuardianRole.selector);
+        vault.revokePendingTimelock();
+
+        vm.prank(GUARDIAN);
+        vault.revokePendingTimelock();
+        skip(3 days);
+        vm.expectRevert(CuratorVault.NoPendingValue.selector);
+        vault.acceptTimelock();
+        assertEq(vault.timelock(), 3 days);
+    }
+
+    function test_timelock_mustStayWithinBounds() public {
+        vm.startPrank(OWNER);
+        vm.expectRevert(CuratorVault.InvalidTimelock.selector);
+        vault.submitTimelock(1 hours);
+        vm.expectRevert(CuratorVault.InvalidTimelock.selector);
+        vault.submitTimelock(30 days);
+        vm.stopPrank();
+    }
+
+    function test_setFee_revertsAboveMax() public {
+        vm.prank(OWNER);
+        vm.expectRevert(CuratorVault.MaxFeeExceeded.selector);
+        vault.setFee(0.51e18);
+    }
+
     function test_timelockDecrease_isTimelocked() public {
         vm.prank(OWNER);
         vault.submitTimelock(3 days); // increase: instant
@@ -184,7 +219,7 @@ contract CuratorVaultTest is BaseTest {
         vm.startPrank(attacker);
         usdc.approve(address(vault), type(uint256).max);
         vault.deposit(1, attacker);
-        usdc.transfer(address(vault), 10_000e6); // donation
+        assertTrue(usdc.transfer(address(vault), 10_000e6)); // donation
         vm.stopPrank();
 
         uint256 victimShares = _deposit(1_000e6);

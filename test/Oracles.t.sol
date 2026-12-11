@@ -23,8 +23,9 @@ contract OraclesTest is Test {
 
     function test_chainlink_revertsWhenStale() public {
         MockAggregator ethUsd = new MockAggregator(8, 3000e8);
-        ChainlinkOracleAdapter o =
-            new ChainlinkOracleAdapter(AggregatorV3Interface(address(ethUsd)), AggregatorV3Interface(address(0)), 18, 6, 1 hours);
+        ChainlinkOracleAdapter o = new ChainlinkOracleAdapter(
+            AggregatorV3Interface(address(ethUsd)), AggregatorV3Interface(address(0)), 18, 6, 1 hours
+        );
         skip(2 hours);
         vm.expectRevert(ChainlinkOracleAdapter.StalePrice.selector);
         o.price();
@@ -32,8 +33,9 @@ contract OraclesTest is Test {
 
     function test_chainlink_revertsOnNonPositive() public {
         MockAggregator ethUsd = new MockAggregator(8, 3000e8);
-        ChainlinkOracleAdapter o =
-            new ChainlinkOracleAdapter(AggregatorV3Interface(address(ethUsd)), AggregatorV3Interface(address(0)), 18, 6, 1 hours);
+        ChainlinkOracleAdapter o = new ChainlinkOracleAdapter(
+            AggregatorV3Interface(address(ethUsd)), AggregatorV3Interface(address(0)), 18, 6, 1 hours
+        );
         ethUsd.set(0, block.timestamp);
         vm.expectRevert(ChainlinkOracleAdapter.NegativePrice.selector);
         o.price();
@@ -61,6 +63,20 @@ contract OraclesTest is Test {
         skip(1 days + 1);
         vm.expectRevert(NavOracle.StaleNav.selector);
         o.price();
+    }
+
+    function test_nav_haircutIsOwnerOnlyAndBounded() public {
+        NavOracle o = new NavOracle(makeAddr("updater"), 1e18, 6, 6, 1 days, 100, 0);
+
+        vm.prank(makeAddr("stranger"));
+        vm.expectRevert(NavOracle.NotOwner.selector);
+        o.setHaircut(100);
+
+        vm.expectRevert(NavOracle.InvalidHaircut.selector);
+        o.setHaircut(10_000);
+
+        o.setHaircut(500);
+        assertEq(o.price(), uint256(1e36) * 95 / 100);
     }
 
     function test_nav_onlyUpdater() public {

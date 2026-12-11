@@ -1,13 +1,94 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+
 import {BaseTest} from "./BaseTest.sol";
 import {Meridian} from "../src/Meridian.sol";
-import {MarketParams, MarketParamsLib} from "../src/interfaces/IMeridian.sol";
+import {
+    MarketParams,
+    MarketParamsLib,
+    IMeridianFlashLoanCallback,
+    IMeridianSupplyCallback
+} from "../src/interfaces/IMeridian.sol";
 import {FixedRateIrm} from "../src/irm/FixedRateIrm.sol";
+import {MockERC20} from "../src/mocks/Mocks.sol";
+
+/// @dev Borrows via `flashLoan`, records what it received, and optionally approves the repayment.
+contract FlashBorrower is IMeridianFlashLoanCallback {
+    Meridian internal immutable MERIDIAN;
+    bool internal shouldRepay;
+    uint256 public balanceDuringLoan;
+
+    constructor(Meridian meridian) {
+        MERIDIAN = meridian;
+    }
+
+    function borrow(address token, uint256 assets, bool repay) external {
+        shouldRepay = repay;
+        MERIDIAN.flashLoan(token, assets, abi.encode(token));
+    }
+
+    function onMeridianFlashLoan(uint256 assets, bytes calldata data) external {
+        require(msg.sender == address(MERIDIAN), "not meridian");
+        address token = abi.decode(data, (address));
+        balanceDuringLoan = IERC20(token).balanceOf(address(this));
+        if (shouldRepay) IERC20(token).approve(address(MERIDIAN), assets);
+    }
+}
+
+/// @dev Sources the tokens it supplies inside the supply callback, after its position is credited.
+contract JustInTimeSupplier is IMeridianSupplyCallback {
+    Meridian internal immutable MERIDIAN;
+    MockERC20 internal immutable TOKEN;
+
+    constructor(Meridian meridian, MockERC20 token) {
+        MERIDIAN = meridian;
+        TOKEN = token;
+    }
+
+    function supply(MarketParams memory params, uint256 assets) external {
+        MERIDIAN.supply(params, assets, 0, address(this), hex"01");
+    }
+
+    function onMeridianSupply(uint256 assets, bytes calldata) external {
+        require(msg.sender == address(MERIDIAN), "not meridian");
+        TOKEN.mint(address(this), assets);
+        TOKEN.approve(address(MERIDIAN), assets);
+    }
+}
 
 contract MeridianTest is BaseTest {
     using MarketParamsLib for MarketParams;
+
+    /* ------------------------------ governance ------------------------------ */
+
+    function test_governance_isOwnerOnly() public {
+        vm.startPrank(SUPPLIER);
+        vm.expectRevert(Meridian.NotOwner.selector);
+        meridian.enableIrm(address(0xbeef));
+        vm.expectRevert(Meridian.NotOwner.selector);
+        meridian.enableLltv(0.5e18);
+        vm.expectRevert(Meridian.NotOwner.selector);
+        meridian.setFee(params, 0.01e18);
+        vm.expectRevert(Meridian.NotOwner.selector);
+        meridian.setFeeRecipient(SUPPLIER);
+        vm.expectRevert(Meridian.NotOwner.selector);
+        meridian.setOwner(SUPPLIER);
+        vm.stopPrank();
+    }
+
+    function test_enableLltv_mustBeBelow100Percent() public {
+        vm.prank(OWNER);
+        vm.expectRevert(Meridian.MaxLltvExceeded.selector);
+        meridian.enableLltv(1e18);
+    }
+
+    function test_setFee_revertsAboveMax() public {
+        vm.prank(OWNER);
+        vm.expectRevert(Meridian.MaxFeeExceeded.selector);
+        meridian.setFee(params, 0.26e18);
+    }
 
     /* ----------------------------- market setup ----------------------------- */
 
@@ -89,6 +170,22 @@ contract MeridianTest is BaseTest {
         vm.prank(BORROWER);
         vm.expectRevert(Meridian.InsufficientCollateral.selector);
         meridian.borrow(params, 2_581e6, 0, BORROWER, BORROWER);
+    }
+
+    function test_borrow_onlyAuthorized() public {
+        _supply(SUPPLIER, 10_000e6);
+        _depositCollateral(BORROWER, 1 ether);
+
+        vm.prank(LIQUIDATOR);
+        vm.expectRevert(Meridian.Unauthorized.selector);
+        meridian.borrow(params, 100e6, 0, BORROWER, LIQUIDATOR);
+
+        vm.prank(BORROWER);
+        meridian.setAuthorization(LIQUIDATOR, true);
+        vm.prank(LIQUIDATOR);
+        meridian.borrow(params, 100e6, 0, BORROWER, LIQUIDATOR);
+        assertEq(usdc.balanceOf(LIQUIDATOR), 100e6);
+        assertEq(meridian.expectedBorrowAssets(params, BORROWER), 100e6, "debt sits with the authoriser");
     }
 
     function test_withdrawCollateral_revertsIfUnhealthy() public {
@@ -238,7 +335,40 @@ contract MeridianTest is BaseTest {
         (uint256 tsa,, uint256 tba,,,) = _market();
         assertEq(tba, 0);
         assertLt(tsa, 10_000e6, "suppliers absorb the loss");
-        assertApproxEqAbs(tsa, 10_000e6 - 2_500e6 + uint256(2_000e6) * 1e18 / meridian.liquidationIncentiveFactor(LLTV), 2);
+        assertApproxEqAbs(
+            tsa, 10_000e6 - 2_500e6 + uint256(2_000e6) * 1e18 / meridian.liquidationIncentiveFactor(LLTV), 2
+        );
+    }
+
+    /* ------------------------- callbacks & flash loans ---------------------- */
+
+    function test_supplyCallback_runsBeforeTokensArePulled() public {
+        JustInTimeSupplier jit = new JustInTimeSupplier(meridian, usdc);
+        jit.supply(params, 500e6);
+        assertEq(meridian.expectedSupplyAssets(params, address(jit)), 500e6);
+        assertEq(usdc.balanceOf(address(meridian)), 500e6);
+    }
+
+    function test_flashLoan_lendsAndRecoversLiquidity() public {
+        _supply(SUPPLIER, 1_000e6);
+        FlashBorrower fb = new FlashBorrower(meridian);
+        fb.borrow(address(usdc), 1_000e6, true);
+        assertEq(fb.balanceDuringLoan(), 1_000e6);
+        assertEq(usdc.balanceOf(address(meridian)), 1_000e6);
+        assertEq(usdc.balanceOf(address(fb)), 0);
+    }
+
+    function test_flashLoan_revertsIfNotRepaid() public {
+        _supply(SUPPLIER, 1_000e6);
+        FlashBorrower fb = new FlashBorrower(meridian);
+        vm.expectRevert();
+        fb.borrow(address(usdc), 1_000e6, false);
+    }
+
+    function test_flashLoan_revertsOnZeroAssets() public {
+        FlashBorrower fb = new FlashBorrower(meridian);
+        vm.expectRevert(Meridian.ZeroAssets.selector);
+        fb.borrow(address(usdc), 0, true);
     }
 
     /* ---------------------------------- fuzz -------------------------------- */
