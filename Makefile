@@ -17,7 +17,7 @@ export PATH := $(HOME)/.foundry/bin:$(PATH)
 	keeper allocator crash ui e2e clean
 
 help: ## Show this help
-	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-10s\033[0m %s\n", $$1, $$2}'
+	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-10s\033[0m %s\n", $$1, $$2}'
 
 # --------------------------------------------------------------------------- #
 #                                  Contracts                                  #
@@ -60,7 +60,7 @@ abis: build ## Regenerate typed ABIs for the keeper and dashboard
 anvil: ## Start a local devnet with 2-second blocks
 	anvil --block-time 2
 
-deploy: abis ## Deploy the protocol, three markets and a vault to $(RPC)
+deploy: abis ## Deploy the protocol, three markets and a vault to RPC (default: local anvil)
 	forge script script/Deploy.s.sol --rpc-url $(RPC) --broadcast
 
 seed: ## Advance past the cap timelock, accept caps and open demo positions

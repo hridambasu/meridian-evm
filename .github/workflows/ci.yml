@@ -1,0 +1,93 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FOUNDRY_VERSION: v1.5.1
+
+jobs:
+  contracts:
+    name: Contracts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: ${{ env.FOUNDRY_VERSION }}
+
+      - name: Check formatting
+        run: forge fmt --check
+
+      - name: Build and check contract sizes
+        run: forge build --sizes
+
+      - name: Lint
+        run: forge lint
+
+      - name: Test (CI profile)
+        run: forge test -vvv
+        env:
+          FOUNDRY_PROFILE: ci
+
+  offchain:
+    name: Keeper and dashboard
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: ${{ env.FOUNDRY_VERSION }}
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            keeper/package-lock.json
+            dashboard/package-lock.json
+
+      - name: Generate ABIs
+        run: forge build && node keeper/scripts/gen-abis.mjs
+
+      - name: Keeper typecheck
+        working-directory: keeper
+        run: npm ci && npm run typecheck
+
+      - name: Dashboard build
+        working-directory: dashboard
+        run: npm ci && npm run build
+
+  e2e:
+    name: End-to-end demo
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: ${{ env.FOUNDRY_VERSION }}
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: keeper/package-lock.json
+
+      - name: Deploy, seed, shock prices, liquidate, reallocate
+        run: make e2e
